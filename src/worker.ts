@@ -279,6 +279,9 @@ async function notify(env: Env, slug: string, state: LiveState, isPrivate: boole
 
 export default {
   async fetch(req, env, ctx): Promise<Response> {
+    if (!env.LIVE || !env.STORE || !env.BLOBS) {
+      env = { ...env, LIVE: ctx.exports.Live, STORE: ctx.exports.Store, BLOBS: ctx.exports.Blobs };
+    }
     const url = new URL(req.url);
     let res: Response;
     try {

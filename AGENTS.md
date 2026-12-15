@@ -8,13 +8,13 @@ tack: a private postplan.dev. A Cloudflare Worker + SQLite-backed Durable Object
 - `src/blobs.ts`: the `Blobs` Durable Object, one SQLite-backed shard per document UUID.
 - `cli/tack.ts`: the whole CLI, zero dependencies. Node built-ins only and erasable TypeScript only, so it runs as-is on Node 22.18+ (type stripping) and Bun, and `bun run build` bundles it to `dist/cli` for Node 20+.
 - `skill/tack/SKILL.md`: skill that tells agents how to use the CLI.
-- `wrangler.jsonc`: Worker config. Deployed from the Cloudflare dashboard via GitHub, so this file is the source of truth on every push. Its build step bundles the CLI and copies the skill and `cli/install.sh` into `dist/`, served as static assets at `/cli`, `/skill.md` and `/install` (free, no Worker invocation), so installs always match the deployed Worker. The installer saves the CLI as `~/.local/share/tack/tack.mjs` (the `.mjs` makes it ESM on every Node 20+, regardless of package.json scope) and links `~/.local/bin/tack` to it. `tack update` re-downloads the CLI and a downloaded skill through unique temp files, and refuses to touch anything inside a git checkout.
+- `cloudflare.config.ts`: Worker config. Deployed from Workers Builds on GitHub pushes. The `bun run build` step bundles the CLI and copies the skill and `cli/install.sh` into `dist/`, served as static assets at `/cli`, `/skill.md` and `/install` (free, no Worker invocation), so installs always match the deployed Worker. The installer saves the CLI as `~/.local/share/tack/tack.mjs` (the `.mjs` makes it ESM on every Node 20+, regardless of package.json scope) and links `~/.local/bin/tack` to it. `tack update` re-downloads the CLI and a downloaded skill through unique temp files, and refuses to touch anything inside a git checkout.
 
 ## Commands
 
 ```sh
 bun install
-bun run check     # wrangler types + tsc for worker and cli
+bun run check     # cf workers types + tsc for worker and cli
 printf 'TACK_TOKEN=dev\nDOCS_HOST=127.0.0.1:8787\nLIST_HOST=list.localhost:8787\nPRIVATE_HOST=private.localhost:8787\n' > .dev.vars
 bun run dev       # local worker with SQLite-backed Durable Objects on :8787; docs on 127.0.0.1, doc list on list.localhost
 TACK_URL=http://127.0.0.1:8787 TACK_TOKEN=dev XDG_CONFIG_HOME=/tmp/tack-cfg ./cli/tack.ts upload x.html

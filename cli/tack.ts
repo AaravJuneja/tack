@@ -330,7 +330,7 @@ async function open(argv: string[]) {
     if (!cfg.token) throw new Error("no token yet (run `tack setup`)");
     const info = await api<{ listUrl: string | null; privateUrl?: string | null; privateUnlock?: boolean }>(cfg, "/api/info");
     const base = o.private ? info.privateUrl : info.listUrl;
-    if (!base) throw new Error(o.private ? "this instance has no private docs" : "this instance has no doc list (set LIST_HOST in wrangler.jsonc)");
+    if (!base) throw new Error(o.private ? "this instance has no private docs" : "this instance has no doc list (set the list host in worker-hosts.json)");
     if (o.private && !info.privateUnlock) throw new Error("open the private doc directly to sign in through Cloudflare Access");
     const exp = Math.floor(Date.now() / 1000) + 600;
     const purpose = o.private ? "unlock:private" : "unlock";
@@ -425,18 +425,18 @@ async function setup(argv: string[]) {
     await connect({ url, token }, 1);
   } else {
     const repo = path.join(path.dirname(await realpath(process.argv[1])), "..");
-    const config = await readText(path.join(repo, "wrangler.jsonc"));
+    const config = await readJson(path.join(repo, "worker-hosts.json"));
     if (config === null) {
-      throw new Error("creating or rotating the token runs wrangler from a tack checkout; on this machine use `tack setup --token`");
+      throw new Error("creating or rotating the token runs cf from a tack checkout; on this machine use `tack setup --token`");
     }
-    const hosts = [...config.matchAll(/"pattern"\s*:\s*"([^"/]+)/g)].map((m) => m[1]);
+    const hosts = Object.values(config as Record<string, unknown>);
     if (!hosts.includes(new URL(url).hostname)) {
       throw new Error(`this sets the token on the Worker in ${repo} (${hosts.join(", ")}), not ${url}; use \`tack setup --token\` for other instances`);
     }
-    console.log("setting TACK_TOKEN on the Worker with wrangler...");
-    if ((await run(["bunx", "wrangler", "secret", "put", "TACK_TOKEN"], { input: token, cwd: repo, inherit: true })) !== 0) {
+    console.log("setting TACK_TOKEN on the Worker with cf...");
+    if ((await run(["bun", "run", "cf", "workers", "secrets", "update", "TACK_TOKEN", "--type", "secret_text"], { input: token, cwd: repo, inherit: true })) !== 0) {
       throw new Error(
-        "wrangler failed. Is the Worker deployed and are you logged in (`bunx wrangler login`)? With several Cloudflare accounts, set CLOUDFLARE_ACCOUNT_ID.",
+        "cf failed. Is the Worker deployed and are you logged in (`bun run cf auth login`)? With several Cloudflare accounts, set CLOUDFLARE_ACCOUNT_ID.",
       );
     }
   }

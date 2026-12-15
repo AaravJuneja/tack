@@ -7,14 +7,15 @@
     "tack": "cli/tack.ts"
   },
   "scripts": {
-    "dev": "bun -e 'const c = Bun.JSONC.parse(await Bun.file(\"wrangler.jsonc\").text()); delete c.routes; await Bun.write(\"wrangler.dev.json\", JSON.stringify(c))' && wrangler dev -c wrangler.dev.json",
-    "deploy": "wrangler deploy",
-    "types": "wrangler types --include-env=false",
+    "dev": "bun run build && cf dev --mode local -- --infer-origin-from-routes=false",
+    "deploy": "bun run build && cf deploy",
+    "types": "cf workers types",
     "check": "bun run types >/dev/null && tsc --noEmit && tsc --noEmit -p cli",
     "build": "rm -rf dist && mkdir dist && bun build cli/tack.ts --target=node --outfile=dist/cli && cp skill/tack/SKILL.md dist/skill.md && cp cli/install.sh dist/install && cp public/* dist/ && test \"$(ls -A dist | tr '\\n' ' ')\" = 'apple-touch-icon.png cli favicon.ico favicon.svg install skill.md '"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "cf": "1.1.0",
     "typescript": "^7.0.2",
     "wrangler": "^4.173.1"
   }

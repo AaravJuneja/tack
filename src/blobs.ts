@@ -7,7 +7,7 @@ const hex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map((n) => n.toString
 type BlobRow = { id: string; size: number };
 type PutResult = "ok" | "mismatch" | "changed";
 
-type Env = { STORE: DurableObjectNamespace<Store> };
+type Env = { STORE?: DurableObjectNamespace<Store> };
 
 export class Blobs extends DurableObject<Env> {
   private sql = this.ctx.storage.sql;
@@ -123,7 +123,7 @@ export class Blobs extends DurableObject<Env> {
 
   private async initialize(docId: string) {
     // An empty shard can be either new or erased. Only the catalog can tell them apart.
-    const catalog = this.env.STORE.getByName("catalog");
+    const catalog = (this.env.STORE ?? this.ctx.exports.Store).getByName("catalog");
     if (!(await catalog.canWriteBlobs(docId)) || this.erased || this.initialized) return;
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`CREATE TABLE files (
