@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "packageManager": "bun@1.5.0",
   "bin": {
     "tack": "cli/tack.ts"
   },
@@ -15,8 +16,8 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "cf": "1.1.0",
-    "typescript": "^7.0.2",
-    "wrangler": "^4.173.1"
+    "cf": "1.2.0",
+    "typescript": "^7.1.2",
+    "wrangler": "^4.176.0"
   }
 }
