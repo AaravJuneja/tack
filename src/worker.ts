@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { clearGoogleCookie, finishGoogle, googleConfig, startGoogle } from "./google";
 import { Blobs, MAX_BLOB_BYTES } from "./blobs";
 
 export { Blobs };
@@ -8,6 +9,7 @@ interface Env {
   STORE: DurableObjectNamespace<Store>;
   BLOBS: DurableObjectNamespace<Blobs>;
   TACK_TOKEN?: string;
+  TACK_GOOGLE_AUTH?: string;
   DOCS_HOST?: string;
   LIST_HOST?: string;
   PRIVATE_HOST?: string;
@@ -40,6 +42,7 @@ type Meta = {
   versions: Version[];
 };
 type DocSummary = { slug: string; title: string; updatedAt: string; latest: number; versions: number; private: boolean };
+type DocList = { docs: DocSummary[]; rev: string };
 type UploadBody = {
   files?: Record<string, unknown>;
   size?: number;
@@ -88,9 +91,18 @@ export class Live extends DurableObject<Env> {
     const scope = req.headers.get("x-tack-scope") ?? "public";
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, [scope]);
+    if (scope === "list") {
+      const rev = new URL(req.url).searchParams.get("rev");
+      const current = rev === null ? null : await store(this.env).listRev().catch((err) => {
+        console.error("list revision check failed", err);
+        return null;
+      });
+      if (current === null || rev !== current) server.send("{}");
+      return new Response(null, { status: 101, webSocket: client });
+    }
     const state = await this.ctx.storage.get<string>("state");
     const stored = (await this.ctx.storage.get<string>("scope")) ?? "public";
-    if (state && scope !== "list") {
+    if (state) {
       if (stored === scope) server.send(state);
       else bye(server);
     }
@@ -119,7 +131,7 @@ export class Live extends DurableObject<Env> {
   }
 
   ping() {
-    for (const ws of this.ctx.getWebSockets()) {
+    for (const ws of this.ctx.getWebSockets("list")) {
       try {
         ws.send("{}");
       } catch {}
@@ -156,6 +168,9 @@ export class Store extends DurableObject<Env> {
       is_private INTEGER,
       deleting INTEGER NOT NULL DEFAULT 0
     )`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS documents_list
+      ON documents (updated_at DESC, slug, title, latest, versions, is_private)
+      WHERE meta IS NOT NULL AND deleting = 0`);
   }
 
   getMeta(slug: string): string | null {
@@ -167,22 +182,22 @@ export class Store extends DurableObject<Env> {
 
   saveMeta(json: string, expected: string | null): boolean {
     const meta = JSON.parse(json) as Meta;
-    return this.sql.exec(
+    return this.changeList(() => this.sql.exec(
       `UPDATE documents SET meta = ?, etag = ?, title = ?, updated_at = ?, latest = ?, versions = ?, is_private = ?
        WHERE slug = ? AND id = ? AND etag IS ? AND deleting = 0`,
       json, crypto.randomUUID(), meta.title, meta.updatedAt, meta.versions.at(-1)!.n,
       meta.versions.length, Number(Boolean(meta.private)), meta.slug, meta.id, expected,
-    ).rowsWritten > 0;
+    ).rowsWritten > 0);
   }
 
   moveDoc(from: string, json: string, expected: string): boolean {
     const meta = JSON.parse(json) as Meta;
-    return this.sql.exec(
+    return this.changeList(() => this.sql.exec(
       `UPDATE documents SET slug = ?, meta = ?, etag = ?
        WHERE slug = ? AND id = ? AND etag = ? AND deleting = 0
          AND NOT EXISTS (SELECT 1 FROM documents WHERE slug = ?)`,
       meta.slug, json, crypto.randomUUID(), from, meta.id, expected, meta.slug,
-    ).rowsWritten > 0;
+    ).rowsWritten > 0);
   }
 
   async removeDoc(slug: string): Promise<RemoveResult> {
@@ -190,7 +205,10 @@ export class Store extends DurableObject<Env> {
     if (!doc) return { status: "missing" };
     const { id, meta } = doc;
     if (this.activePuts.has(id) || this.activeDeletes.has(id)) return { status: "busy" };
-    this.sql.exec("UPDATE documents SET deleting = 1 WHERE id = ?", id);
+    this.changeList(() => {
+      const hidden = this.sql.exec("UPDATE documents SET deleting = 1 WHERE id = ? AND deleting = 0", id).rowsWritten > 0;
+      return hidden && meta !== null;
+    });
     this.activeDeletes.add(id);
     try {
       await blobs(this.env, id).erase();
@@ -201,22 +219,37 @@ export class Store extends DurableObject<Env> {
     }
   }
 
+  private changeList(update: () => boolean): boolean {
+    const changed = this.ctx.storage.transactionSync(() => {
+      if (!update()) return false;
+      this.ctx.storage.kv.put("listRev", crypto.randomUUID());
+      return true;
+    });
+    if (changed) {
+      this.ctx.waitUntil(live(this.env, LIST_LIVE).ping().catch((err) => console.error("list notify failed", err)));
+    }
+    return changed;
+  }
+
+  listRev(): string {
+    return this.ctx.storage.kv.get<string>("listRev") ?? "0";
+  }
+
   listDocs(): string {
     const rows = this.sql
       .exec<{ slug: string; title: string; updated_at: string; latest: number; versions: number; is_private: number }>(
         "SELECT slug, title, updated_at, latest, versions, is_private FROM documents WHERE meta IS NOT NULL AND deleting = 0 ORDER BY updated_at DESC, slug",
       )
       .toArray();
-    return JSON.stringify(
-      rows.map((r): DocSummary => ({
-        slug: r.slug,
-        title: r.title,
-        updatedAt: r.updated_at,
-        latest: r.latest,
-        versions: r.versions,
-        private: Boolean(r.is_private),
-      })),
-    );
+    const docs = rows.map((r): DocSummary => ({
+      slug: r.slug,
+      title: r.title,
+      updatedAt: r.updated_at,
+      latest: r.latest,
+      versions: r.versions,
+      private: Boolean(r.is_private),
+    }));
+    return JSON.stringify({ docs, rev: this.listRev() } satisfies DocList);
   }
 
   async putBlob(slug: string, hash: string, body: ReadableStream<Uint8Array> | null, length: number, expected?: string) {
@@ -273,8 +306,11 @@ async function nextGen(env: Env, slug: string): Promise<number> {
 
 async function notify(env: Env, slug: string, state: LiveState, isPrivate: boolean | undefined) {
   const scope = isPrivate ? "private" : "public";
-  const results = await Promise.allSettled([live(env, slug).notify(state, scope), live(env, LIST_LIVE).ping()]);
-  for (const r of results) if (r.status === "rejected") console.error("live notify failed", r.reason);
+  try {
+    await live(env, slug).notify(state, scope);
+  } catch (err) {
+    console.error("live notify failed", err);
+  }
 }
 
 export default {
@@ -362,15 +398,30 @@ async function privateSite(req: Request, env: Env, ctx: ExecutionContext, url: U
       (socket && req.headers.get("origin") !== url.origin)) {
     return isolate(fail(403, "forbidden"), "'none'");
   }
-  if (auth === "token" && url.pathname === "/login") {
-    const res = req.method === "POST" ? await privateLogin(req, env.TACK_TOKEN!, url) : loginPage(true);
-    return isolate(res, "'none'");
-  }
-  if (!(await (auth === "token" ? hasPrivateSession(req, env.TACK_TOKEN!) : isAccessOwner(req, env)))) {
-    const help = auth === "token"
-      ? "Run <code>tack open --private</code> to unlock private docs, then reload this page."
-      : "Private docs need a Cloudflare Access sign-in.";
-    return isolate(html(page("tack", `<h1>📌 tack</h1><p class="m">${help}</p>`), 403), "'none'");
+  if (auth === "token") {
+    if (url.pathname === "/login") {
+      const res = req.method === "POST" ? await privateLogin(req, env.TACK_TOKEN!, url) : privateLoginPage(200, url, env);
+      return isolate(res, "'none'");
+    }
+    if (url.pathname === "/login/google" || url.pathname === "/login/google/callback") {
+      const google = googleConfig(env.TACK_GOOGLE_AUTH);
+      if (!google || req.method !== "GET") return isolate(notFound(), "'none'");
+      if (url.pathname === "/login/google") return isolate(await startGoogle(google, url), "'none'");
+      const result = await finishGoogle(req, google, url);
+      const headers = new Headers({
+        location: "next" in result ? result.next : `/login?google=${result.error}`,
+        "cache-control": "no-store, no-transform",
+      });
+      headers.append("set-cookie", clearGoogleCookie());
+      if ("next" in result) headers.append("set-cookie", await privateSessionCookie(env.TACK_TOKEN!));
+      return isolate(new Response(null, { status: 303, headers }), "'none'");
+    }
+    if (!(await hasPrivateSession(req, env.TACK_TOKEN!))) {
+      return isolate(socket ? fail(403, "forbidden") : privateLoginPage(403, url, env), "'none'");
+    }
+  } else if (!(await isAccessOwner(req, env))) {
+    if (socket) return isolate(fail(403, "forbidden"), "'none'");
+    return isolate(html(page("tack", `<h1>📌 tack</h1><p class="m">Private docs need a Cloudflare Access sign-in.</p>`), 403), "'none'");
   }
   if (url.pathname === "/") {
     if (auth === "access" && env.LIST_HOST) return isolate(redirect(`${url.protocol}//${env.LIST_HOST}/`), "'none'");
@@ -410,15 +461,19 @@ async function privateLogin(req: Request, token: string, url: URL): Promise<Resp
   if (req.headers.get("origin") !== url.origin || !(await checkPrivateGrant(token, code, "unlock", 660))) {
     return text("that private unlock link didn't work or has expired", 403);
   }
-  const exp = Math.floor(Date.now() / 1000) + PRIVATE_SESSION_SECONDS;
-  const value = `${exp}.${await hmac(token, `session:private:${exp}`)}`;
   return new Response(null, {
     status: 204,
     headers: {
       "cache-control": "no-store, no-transform",
-      "set-cookie": `${PRIVATE_COOKIE}=${value}; Max-Age=${PRIVATE_SESSION_SECONDS}; Path=/; HttpOnly; Secure; SameSite=Lax`,
+      "set-cookie": await privateSessionCookie(token),
     },
   });
+}
+
+async function privateSessionCookie(token: string): Promise<string> {
+  const exp = Math.floor(Date.now() / 1000) + PRIVATE_SESSION_SECONDS;
+  const value = `${exp}.${await hmac(token, `session:private:${exp}`)}`;
+  return `${PRIVATE_COOKIE}=${value}; Max-Age=${PRIVATE_SESSION_SECONDS}; Path=/; HttpOnly; Secure; SameSite=Lax`;
 }
 
 let accessKeys: Map<string, CryptoKey> | undefined;
@@ -547,7 +602,7 @@ async function api(req: Request, env: Env, ctx: ExecutionContext, url: URL): Pro
 
   if (!slug) {
     if (req.method !== "GET") return fail(405, "method not allowed");
-    const docs = await listDocs(env);
+    const { docs } = await listDocs(env);
     return json({ ok: true, docs: docs.map((d) => ({ ...d, url: `${docsOrigin(env, url, d.private)}/${d.slug}` })) });
   }
   if (req.method === "GET") {
@@ -752,8 +807,8 @@ async function getMeta(env: Env, slug: string): Promise<Meta | null> {
   return (await storedMeta(env, slug))?.meta ?? null;
 }
 
-async function listDocs(env: Env): Promise<DocSummary[]> {
-  return JSON.parse(await store(env).listDocs()) as DocSummary[];
+async function listDocs(env: Env): Promise<DocList> {
+  return JSON.parse(await store(env).listDocs()) as DocList;
 }
 
 async function serveDoc(req: Request, env: Env, ctx: ExecutionContext, url: URL, scope: Scope): Promise<Response> {
@@ -857,7 +912,7 @@ async function readBlob(env: Env, ctx: ExecutionContext, id: string, hash: strin
   return mine;
 }
 
-const SOCKET_JS = `var socket = function (url, onMessage, onOpen, alive) {
+const SOCKET_JS = `var socket = function (url, onMessage, alive) {
     var ws = null, tries = 0, opened = 0;
     var retry = function () {
       ws = null;
@@ -867,8 +922,8 @@ const SOCKET_JS = `var socket = function (url, onMessage, onOpen, alive) {
     };
     var connect = function () {
       if (ws || !alive()) return;
-      var w = (ws = new WebSocket(url));
-      w.onopen = function () { opened = Date.now(); onOpen(); };
+      var w = (ws = new WebSocket(url()));
+      w.onopen = function () { opened = Date.now(); };
       w.onmessage = function (m) {
         if (m.data !== '{"gone":true}') return onMessage(m.data);
         w.onclose = null;
@@ -981,9 +1036,8 @@ const BAR_JS = `(function (d) {
     render();
   };
   socket(
-    base.replace(/^http/, "ws") + "_live",
+    function () { return base.replace(/^http/, "ws") + "_live"; },
     function (data) { try { sync(JSON.parse(data)); } catch (_) {} },
-    function () {},
     function () { return !dead; }
   );
 })(__DATA__);`;
@@ -1065,16 +1119,22 @@ if (q) q.addEventListener("input", filter);`;
 
 const LIST_JS = `(function () {
   ${SOCKET_JS}
-  var timer = 0, stale = false, first = true;
+  var count = document.getElementById("count");
+  var timer = 0, request = 0, stale = false;
   var refresh = async function () {
     stale = false;
+    var id = ++request;
     var res = await fetch("/", { cache: "no-store" }).catch(function () { return null; });
     if (!res || !res.ok) return;
     var next = new DOMParser().parseFromString(await res.text(), "text/html");
+    if (id !== request) return;
+    var nextCount = next.getElementById("count");
     var oldBody = document.querySelector("tbody"), newBody = next.querySelector("tbody");
-    if (!oldBody || !newBody) return location.reload();
+    if (!nextCount || Boolean(oldBody) !== Boolean(newBody)) return location.reload();
+    count.dataset.rev = nextCount.dataset.rev;
+    count.textContent = nextCount.textContent;
+    if (!oldBody) return;
     oldBody.innerHTML = newBody.innerHTML;
-    document.getElementById("count").textContent = next.getElementById("count").textContent;
     ages();
     filter();
   };
@@ -1087,9 +1147,8 @@ const LIST_JS = `(function () {
     if (document.visibilityState === "visible" && stale) changed();
   });
   socket(
-    location.origin.replace(/^http/, "ws") + "/_live",
+    function () { return location.origin.replace(/^http/, "ws") + "/_live?rev=" + encodeURIComponent(count.dataset.rev); },
     changed,
-    function () { if (!first) changed(); first = false; },
     function () { return true; }
   );
 })();`;
@@ -1102,7 +1161,7 @@ function page(title: string, body: string, extraJs = ""): string {
 const time = (iso: string) => `<time datetime="${esc(iso)}">${esc(iso.slice(0, 16).replace("T", " "))}</time>`;
 
 async function indexPage(env: Env, url: URL): Promise<Response> {
-  const docs = await listDocs(env);
+  const { docs, rev } = await listDocs(env);
   const rows = docs
     .map((d) => {
       const origin = esc(docsOrigin(env, url, d.private));
@@ -1115,7 +1174,7 @@ async function indexPage(env: Env, url: URL): Promise<Response> {
   return html(
     page(
       "tack",
-      `<h1>📌 tack</h1><div class="m" id="count">${docs.length} doc${docs.length === 1 ? "" : "s"}</div>` +
+      `<h1>📌 tack</h1><div class="m" id="count" data-rev="${esc(rev)}">${docs.length} doc${docs.length === 1 ? "" : "s"}</div>` +
         (docs.length
           ? `<input id="q" placeholder="Filter…" autofocus><table><tbody>${rows}</tbody></table>`
           : `<div class="empty">Nothing here yet. Run <code>tack upload ./plan.html</code>.</div>`),
@@ -1368,19 +1427,103 @@ function decodeEntities(s: string): string {
   });
 }
 
-function loginPage(isPrivate = false): Response {
-  const command = isPrivate ? "tack open --private" : "tack open";
-  const options = isPrivate ? '{ method: "POST", headers: { authorization: "Bearer " + code } }' : '{ method: "POST", body: code }';
+function loginPage(): Response {
   const js = `(async () => {
   const code = location.hash.slice(1);
   history.replaceState(null, "", "/login");
   const say = (t) => (document.getElementById("s").textContent = t);
-  if (!code) return say("Run ${command} for an unlock link.");
-  const res = await fetch("/login", ${options});
+  if (!code) return say("Run tack open for an unlock link.");
+  const res = await fetch("/login", { method: "POST", body: code });
   if (res.ok) location.replace("/");
-  else say("That unlock link didn't work or has expired. Run ${command} again.");
+  else say("That unlock link didn't work or has expired. Run tack open again.");
 })();`;
   return html(page("tack", `<h1>📌 tack</h1><p class="m" id="s">Unlocking…</p><script>${js}</script>`));
+}
+
+function privateLoginPage(status: number, url: URL, env: Env): Response {
+  const google = googleConfig(env.TACK_GOOGLE_AUTH);
+  const next = new URLSearchParams({ next: url.pathname === "/login" ? "/" : url.pathname + url.search });
+  const googleButton = google ? `<p class="method">Sign in with:</p>
+<a class="google" href="/login/google?${esc(next.toString())}"><img src="/google-g.png" width="20" height="20" alt=""> Sign in with Google</a>
+<p class="divider">or</p>` : "";
+  const failures: Record<string, string> = {
+    state: "This sign-in attempt expired. Start again or use an unlock link.",
+    provider: "Google couldn't finish sign-in. Try again or use an unlock link.",
+    account: "This Google account isn't approved. Choose an approved account or use an unlock link.",
+  };
+  const failure = url.pathname === "/login" ? url.searchParams.get("google") : null;
+  const error = failure && Object.hasOwn(failures, failure) ? failures[failure] : "";
+  return html(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Log in to private.tack</title><link rel="icon" href="/favicon.svg"><style>
+:root{color-scheme:dark;--bg:#050505;--card:#111;--line:#34343b;--fg:#f5f5f7;--muted:#a9a9b2;--blue:#1d61d4}
+*{box-sizing:border-box}
+body{min-height:100svh;margin:0;display:grid;place-items:center;padding:24px 16px 84px;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}
+main{width:min(100%,460px)}
+.brand{height:38px;display:flex;align-items:center;justify-content:center;gap:9px;font-size:25px;font-weight:700;margin:0 0 22px}
+section{padding:clamp(20px,6vw,32px);background:var(--card);border:1px solid var(--line);border-radius:8px}
+.owner{margin:0 0 16px;color:var(--muted)}
+h1{font-size:20px;line-height:1.3;margin:0 0 16px;font-weight:650}
+.method{margin:0 0 6px;font-weight:550}
+.google{display:flex;align-items:center;gap:12px;min-height:40px;padding:8px 16px;border:1px solid #353537;border-radius:7px;color:var(--fg);background:#131314;text-decoration:none;font-weight:550}
+.google:hover{background:#202024}
+.divider{display:flex;align-items:center;gap:12px;margin:16px 0;color:var(--muted);font-size:13px}
+.divider::before,.divider::after{content:"";flex:1;border-top:1px solid #2a2a2d}
+label{display:block;font-weight:550;margin-bottom:6px}
+input,button{width:100%;min-height:40px;border:1px solid var(--line);border-radius:7px;padding:8px 12px;color:var(--fg);font:inherit}
+input{background:#18181c}input::placeholder{color:var(--muted)}
+button{margin-top:12px;background:linear-gradient(#246cdf,var(--blue));border-color:#276ce0;color:#fff;font-weight:600;cursor:pointer}
+button:hover:not(:disabled){background:var(--blue)}
+button:disabled{opacity:.65;cursor:default}
+:focus-visible{outline:2px solid #8eb7ff;outline-offset:3px}
+#status{color:var(--muted);margin:12px 0 0}#status:empty{margin:0}
+</style></head><body><main>
+<p class="brand"><svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14 2 8 8-2 2-2-2-4 4v2l-2 2-6-6 2-2h2l4-4-2-2zM9 15l-7 7"/></svg> Tack</p>
+<section><p class="owner">juneja</p><h1>Log in to private.tack</h1>
+${googleButton}
+<form><label for="unlock">Unlock link</label><input id="unlock" type="password" placeholder="Link from tack open --private" autocomplete="off" required disabled>
+<button disabled>Unlock private docs</button></form><p id="status" role="status">${error}</p>
+<noscript><p>Enable JavaScript to use an unlock link.</p></noscript>
+</section></main><script>
+const form = document.querySelector("form");
+const input = document.getElementById("unlock");
+const button = form.querySelector("button");
+const status = document.getElementById("status");
+const onLoginPage = location.pathname === "/login";
+function setBusy(busy) { input.disabled = button.disabled = busy; }
+async function unlock(code) {
+  if (!/^[0-9]{1,12}[.][a-f0-9]{64}$/.test(code)) {
+    status.textContent = "Paste the link from tack open --private.";
+    return;
+  }
+  input.value = "";
+  setBusy(true);
+  status.textContent = "Unlocking…";
+  const response = await fetch("/login", {
+    method: "POST", headers: { authorization: "Bearer " + code }, redirect: "error",
+  }).catch(() => null);
+  if (response?.status === 204) {
+    if (onLoginPage) location.replace("/");
+    else location.reload();
+    return;
+  }
+  status.textContent = response?.status === 403
+    ? "That link is invalid or expired. Run tack open --private again."
+    : "Could not sign in. Try opening the link again.";
+  setBusy(false);
+}
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const link = URL.parse(input.value.trim());
+  const code = link?.origin === location.origin && link.pathname === "/login" ? link.hash.slice(1) : "";
+  void unlock(code);
+});
+setBusy(false);
+if (onLoginPage && location.hash) {
+  const code = location.hash.slice(1);
+  history.replaceState(null, "", "/login");
+  void unlock(code);
+}
+</script></body></html>`, status);
 }
 
 function locked(): Response {

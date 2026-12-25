@@ -28,7 +28,7 @@ Run the receipt's `updateCommand` with a note:
 tack upload <path> --slug <slug> --note "what changed" --json
 ```
 
-The `url` stays the same and always shows the latest version. `versionUrl` pins this exact version. Uploading identical content is a no-op (`"unchanged": true`).
+A content update keeps the same `url`, which shows the latest version. `versionUrl` pins this exact version. Uploading identical content reports `"unchanged": true` and keeps the current version number. An explicit privacy change still takes effect and can move the URL to the other host.
 
 ## Read a doc
 

@@ -13,6 +13,7 @@ export default defineConfig(({ mode, isPreview }) => ({
 		entrypoint,
 		env: {
 			TACK_TOKEN: bindings.secret(),
+			TACK_GOOGLE_AUTH: bindings.secret(),
 			DOCS_HOST: bindings.text(hosts.docs),
 			LIST_HOST: bindings.text(hosts.list),
 			PRIVATE_HOST: bindings.text(hosts.private),

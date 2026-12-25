@@ -1,12 +1,13 @@
 <img src=".github/banner.png" alt="tack: let your agents pin HTML to your own Cloudflare" width="100%">
 
-An agent runs `tack upload plan.html` and replies with a link. Uploading again adds a version under the same link, and open tabs update live.
+An agent runs `tack upload plan.html` and replies with a link. Uploading changed content adds a version under the same link, and open tabs update live.
 
 - **Secret links.** Anyone with a link can read it; nobody can guess one.
 - **Private docs.** `--private` docs live on a separate host. Only someone with the Tack token can unlock their browser. No Cloudflare Access subscription or card is needed.
 - **Versions.** `/id` is the latest, `/id/v/2` is pinned, plus `/_history` and `/_diff`.
+- **Live doc list.** `tack open` unlocks the browser list, and `tack list` reads the same indexed SQLite catalog in the terminal. The browser catches up with changes that happen while its live connection is opening or reconnecting.
 - **Anything goes.** Served byte-for-byte: scripts, assets, multi-page folders.
-- **No billing setup.** [Cloudflare Workers Free](https://developers.cloudflare.com/durable-objects/platform/pricing/) stores files and metadata in SQLite-backed Durable Objects. There is no external storage account or keepalive job. The limits are 100 MB per upload request, 1 GB per document across its versions, and 5 GB total across the account. Requests that exceed free quotas fail instead of incurring overage charges.
+- **No billing setup.** [Cloudflare Workers Free](https://developers.cloudflare.com/durable-objects/platform/pricing/) stores files, metadata, and the list index in SQLite-backed Durable Objects. No R2 bucket or keepalive job is required. The limits are 100 MB per upload request, 1 GB per document across its versions, and 5 GB total across the account. Requests that exceed free quotas fail instead of incurring overage charges.
 
 ## Setup
 
@@ -49,9 +50,11 @@ tack update
 
 ## Private docs
 
-Upload with `tack upload plan.html --private`. Run `tack open --private` to unlock the browser, then open the doc link. If your installed CLI doesn't recognize `tack open --private`, run `tack update` after the Worker deploys. The unlock link is valid for 10 minutes and the browser session for seven days. Do not share the unlock link. `tack get` uses your configured API token without a browser.
+Upload with `tack upload plan.html --private`. Run `tack open --private` to get an unlock link. Open the link directly or paste it into the login screen on a private doc to return to that doc after signing in. If your installed CLI doesn't recognize `tack open --private`, run `tack update` after the Worker deploys. The unlock link is valid for 10 minutes and the browser session for seven days. Do not share the unlock link. `tack get` uses your configured API token without a browser.
 
-A plain re-upload keeps the current privacy setting. Use `--public` only if you want all versions of the document to be accessible to anyone with the link. Private docs share an origin with each other and can run scripts, so only upload trusted HTML and scripts there. To disable private docs, remove the private host from `routes` and `vars`.
+To offer Google sign-in, create a Web application client in Google Auth Platform with `https://<private-host>/login/google/callback` as its authorized redirect URI. Set the Worker's `TACK_GOOGLE_AUTH` secret to JSON with `clientId`, `clientSecret`, and `emails` (an array of the Google accounts you allow). If the Google app is in Testing, add the same accounts as test users there. Google sign-in grants browser access to private docs only. The CLI unlock link remains available.
+
+A plain re-upload keeps the current privacy setting. Use `--public` only if you want all versions of the document to be accessible to anyone with the link. Private docs share an origin with each other and can run scripts, so only upload trusted HTML and scripts there. To disable private docs on your instance, remove the `PRIVATE_HOST` binding from `cloudflare.config.ts` and the private domain from `worker-hosts.json`.
 
 If you already use Cloudflare Access, omit `PRIVATE_AUTH`, put `PRIVATE_HOST` behind a self-hosted Access application, and set `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD`. Open private docs directly to sign in through Access. This deployment uses `PRIVATE_AUTH=token` instead.
 
